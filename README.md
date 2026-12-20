@@ -8,6 +8,8 @@
 
 A **100% Standalone & Serverless** Home Assistant custom integration for real-time Istanbul public transport tracking. Communicates directly with official İETT SOAP, NTCAPI, and İBB TKM endpoints without requiring any external proxy or middleware.
 
+See the [Turkish integration privacy policy](docs/PRIVACY_POLICY.md) or [English privacy policy](docs/PRIVACY_POLICY.en.md) for Home Assistant storage, upstream request logs, map tiles and data-subject requests.
+
 ## Installation and first board
 
 1. In HACS, open **Custom repositories** and add `https://github.com/pcislocked/iett-hacs` as an **Integration**.
