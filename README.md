@@ -1,4 +1,4 @@
-# İETT — Istanbul Bus Tracker for Home Assistant (v2.1)
+# İETT — Istanbul Bus Tracker for Home Assistant (v2.2)
 
 [![hacs_badge](https://img.shields.io/badge/HACS-Custom-orange.svg)](https://github.com/hacs/integration)
 [![CI](https://github.com/pcislocked/iett-hacs/actions/workflows/ci.yml/badge.svg)](https://github.com/pcislocked/iett-hacs/actions/workflows/ci.yml)
@@ -27,7 +27,7 @@ No `iett-middle` instance or external gateway key is required for the integratio
 
 ---
 
-## Architecture (v2.1 Standalone)
+## Architecture (v2.2 Standalone)
 
 ```
 ┌──────────────────────────────────────────────────────────┐

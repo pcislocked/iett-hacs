@@ -1756,9 +1756,10 @@ class TestCoordinatorAndConfigFlowV053:
         assert "Duyuru servisine şu an ulaşılamıyor" in content
         assert "if (this.isConnected)" in content
         assert "escapeHtml(" in content
-        # Verify manifest version stays 2.1.4
+        # Verify manifest version is valid semver
         manifest = json.loads((js_path.parent.parent / "manifest.json").read_text(encoding="utf-8"))
-        assert manifest["version"] == "2.1.4"
+        version_parts = str(manifest["version"]).split(".")
+        assert len(version_parts) >= 3 and all(p.isdigit() for p in version_parts)
 
     async def test_tahmintipi_both_directions_119_120_and_cold_stop_depar_warm(
         self, client: IettClient
