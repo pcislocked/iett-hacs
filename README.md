@@ -1,12 +1,29 @@
 # İETT — Istanbul Bus Tracker for Home Assistant (v2.1)
 
 [![hacs_badge](https://img.shields.io/badge/HACS-Custom-orange.svg)](https://github.com/hacs/integration)
-[![Tests](https://img.shields.io/badge/tests-104%20passed-brightgreen)](#development--testing)
+[![CI](https://github.com/pcislocked/iett-hacs/actions/workflows/ci.yml/badge.svg)](https://github.com/pcislocked/iett-hacs/actions/workflows/ci.yml)
 [![HA](https://img.shields.io/badge/Home%20Assistant-2024.1%2B-41BDF5?logo=home-assistant)](https://www.home-assistant.io/)
-[![Version](https://img.shields.io/badge/version-2.1.4-blue)](https://github.com/pcislocked/iett-hacs/releases)
+[![Release](https://img.shields.io/github/v/release/pcislocked/iett-hacs)](https://github.com/pcislocked/iett-hacs/releases/latest)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 A **100% Standalone & Serverless** Home Assistant custom integration for real-time Istanbul public transport tracking. Communicates directly with official İETT SOAP, NTCAPI, and İBB TKM endpoints without requiring any external proxy or middleware.
+
+See the [Turkish integration privacy policy](docs/PRIVACY_POLICY.md) or [English privacy policy](docs/PRIVACY_POLICY.en.md) for Home Assistant storage, upstream request logs, map tiles and data-subject requests.
+
+## Installation and first board
+
+1. In HACS, open **Custom repositories** and add `https://github.com/pcislocked/iett-hacs` as an **Integration**.
+2. Download **İETT Istanbul Bus Tracker**, restart Home Assistant and open **Settings → Devices & services → Add integration → İETT**.
+3. Use a six-digit stop code or search by name. Check the district and direction before choosing a platform. For a route use its public code, such as `500T`. For a vehicle use its door number, such as `C-1753`.
+4. Open a dashboard, add a manual card and paste a [card example](#lovelace-configuration-examples). Verify the board and any sensors you enabled under **Developer Tools → States**. Home Assistant may assign different entity IDs, especially after renaming a device.
+
+| What you need | What to use |
+|---|---|
+| An automation that runs when the dashboard is closed | A tracker with sensor entities. Use the numeric ETA for thresholds. |
+| A dashboard with live stop, route or vehicle data | The included `custom:iett-card` queries Home Assistant through WebSocket. The integration must be loaded, but individual sensors are optional. |
+| A webpage showing the Sarı Hat app | The separate [PWA iframe](https://github.com/pcislocked/iett-pwa/blob/master/docs/EMBED_KIOSK.md) uses its own data service and creates no Home Assistant entities. |
+
+No `iett-middle` instance or external gateway key is required for the integration. If all feeds fail, check outbound connectivity from the Home Assistant host to the municipal services.
 
 ---
 
@@ -55,9 +72,7 @@ Created automatically under the **İETT İstanbul Geneli** device upon integrati
 - **Smart Stop Search:** Search by 6-digit stop code (e.g. `301341`) or by stop name (e.g. `Beşiktaş Meydan`). Results are enriched with direction (`➔ Kadıköy`) and district (`Beşiktaş`) badges so you never pick the wrong side of the street.
 - **Route Filtering:** Track all routes or only specific routes passing through the stop.
 - **Approaching Limit:** Track nearest $N$ buses ($1$ to $10$) or all arriving vehicles.
-- **Relative vs Absolute Time Display:**
-  - **Relative (Default):** Natural countdown like `5 dk`, `3 dk`, `1 dk`, `Yaklaşıyor` (matching official displays and PWA).
-  - **Absolute:** Exact 24-hour arrival clock time (e.g. `14:35`) in Istanbul time (UTC+3).
+- The ETA sensor reports remaining minutes. The arrival clock sensor reports the estimated local time. Choose either or both sensors independently. The card has its own `time_format` setting.
 - **Home Zone Proximity:** Distance-to-target dynamically defaults to your Home Assistant Home Zone coordinates (`Settings` → `System` → `General` → `Home Location`), or can be set to custom coordinates.
 - **Tickbox Granular Entities:**
   - Route number (`sensor.durak_301341_arac_1_hat_no`)
@@ -74,9 +89,12 @@ Created automatically under the **İETT İstanbul Geneli** device upon integrati
 - Active buses operating on route with Gidiş (`G`) and Dönüş (`D`) breakdown.
 - Next scheduled departure timer (`next_dep_g_min`, `next_dep_d_min`) with variant/depar filtering (`all`, `base_only`, or `selected`).
 - Disruption alerts with automatic binary sensor (`binary_sensor.hat_500t_sefer_uyarisi`).
+- With announcements enabled, the active notice sensor (for example `sensor.hat_500t_aktif_sefer_duyurusu`) shows the first notice, up to 255 characters, or `Normal` when no notice is present. Use the count sensor for the total.
+
+Choose specific stop routes or timetable variants during setup. The options dialog can change the filter mode but does not edit the stored `selected_routes` or `selected_depars` lists.
 
 ### 4. 🎯 1c) Single Vehicle Tracker
-- Strict Kapı No validation (`X-NNNN` or `XX-NNNN`, e.g. `C-1753`, `A-001`, `M-1042`).
+- Kapı No format is one or two letters, a hyphen and three to five digits (for example `A-001` or `C-1753`).
 - GPS Device Tracker entity (`device_tracker.arac_c_1753_konum`).
 - Real-time plate, speed, route, and duty status.
 - Off-duty vehicles gracefully report `online: false` without triggering `unavailable` errors.
@@ -88,10 +106,11 @@ Created automatically under the **İETT İstanbul Geneli** device upon integrati
 Included automatically with the integration! The card connects directly to Home Assistant's WebSocket API (`hass.callWS`) and can operate **with or without configured sensor entities**.
 
 ### Features:
-- **Visibility-Aware Polling:** Zero network traffic when the browser tab is hidden or screen is locked (`document.visibilityState === "hidden"`).
+- Card polling pauses when the browser reports a hidden page. Configured sensor coordinators keep their own update intervals.
+- Set `refresh_interval` in seconds (default 20, minimum 10). The stop board accepts `max_items` from 1 to 30. This limits card rows independently of tracker settings.
 - **Time Display Modes:**
   - `relative` *(Default)*: Remaining minutes countdown (e.g. `5 dk`, `Yaklaşıyor`).
-  - `absolute`: Scheduled arrival clock time (e.g. `14:35`).
+  - `absolute`: Estimated arrival clock time (e.g. `14:35`).
   - `both`: Shows relative time with clock time (e.g. `5 dk • 14:35`).
 - **Visual Card Editor:** Full UI configuration with live preview, mode selection, and stop/route inputs.
 - **3 Visual Themes:**
@@ -144,7 +163,18 @@ Configuration error: Custom element doesn't exist: iett-card.
 
 ## Automation Recipes
 
+### Refresh the shared fleet cache
+
+Run `iett.refresh_fleet` once from **Developer Tools → Actions** to request a new SOAP fleet snapshot. It needs no target or service data. The integration normally manages this cache automatically.
+
+```yaml
+action: iett.refresh_fleet
+```
+
 ### Notification when your bus is 5 minutes away
+
+Configure the tracker to follow only 500T, enable the ETA and plate sensors and replace the example entity IDs and notification service with those in your installation. The trigger fires when the first vehicle's ETA crosses below six minutes.
+
 ```yaml
 alias: "İETT 500T 5 Dakika Kaldı Bildirimi"
 trigger:
@@ -169,15 +199,18 @@ action:
 ## Development & Testing
 
 ```bash
-# Install test dependencies
-pip install -r requirements_test.txt
+# Use a fresh virtual environment
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install homeassistant -r requirements_test.txt
 
-# Run pytest test suite (88 tests)
-python -m pytest -v
+# Run the integration tests
+python -m pytest --cov=custom_components.iett --cov-report=term-missing
 
 # Run linter & formatter checks
 ruff check .
 ruff format --check .
+node --check custom_components/iett/frontend/iett-card.js
 ```
 
 ---

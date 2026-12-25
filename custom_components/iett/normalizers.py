@@ -232,9 +232,13 @@ def format_announcement_attributes(
         raw_msg = first.get("message")
         raw_time = first.get("updated_at")
 
-        first_type = str(raw_type).strip() if raw_type is not None and str(raw_type).strip() else None
+        first_type = (
+            str(raw_type).strip() if raw_type is not None and str(raw_type).strip() else None
+        )
         first_msg = str(raw_msg).strip() if raw_msg is not None and str(raw_msg).strip() else None
-        first_time = str(raw_time).strip() if raw_time is not None and str(raw_time).strip() else None
+        first_time = (
+            str(raw_time).strip() if raw_time is not None and str(raw_time).strip() else None
+        )
 
         detail = format_announcement_item(first) or empty_detail_msg
         summary_items = [format_announcement_item(a) for a in anns if format_announcement_item(a)]
