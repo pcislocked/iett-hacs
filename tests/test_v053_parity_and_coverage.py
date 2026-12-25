@@ -1759,3 +1759,102 @@ class TestCoordinatorAndConfigFlowV053:
         # Verify manifest version stays 2.1.4
         manifest = json.loads((js_path.parent.parent / "manifest.json").read_text(encoding="utf-8"))
         assert manifest["version"] == "2.1.4"
+
+    async def test_tahmintipi_both_directions_119_120_and_cold_stop_depar_warm(
+        self, client: IettClient
+    ) -> None:
+        queried_yons: list[tuple[str, str]] = []
+
+        async def mock_ntc(alias: str, data: dict[str, Any]) -> Any:
+            if alias == "ybs":
+                return [
+                    {
+                        "hatkodu": "15KB",
+                        "hatadi": "KOZYATAĞI - BEYKOZ",
+                        "guzergah": "15KB_G_D6642",
+                        "dakika": 4,
+                        "saat": "15:04",
+                        "kapino": "M-4745",
+                        "tahmintipi": 0,
+                    },
+                    {
+                        "hatkodu": "15TY",
+                        "hatadi": "TOKATKÖY - ÜMRANİYE",
+                        "guzergah": "15TY_D_D2886",
+                        "dakika": 6,
+                        "saat": "15:06",
+                        "kapino": "C-1047",
+                        "tahmintipi": 1,
+                    },
+                ]
+            if alias == "mainGetRoute":
+                hk = str(data.get("HATYONETIM.HAT.HAT_KODU"))
+                yon = str(data.get("HATYONETIM.GUZERGAH.YON"))
+                queried_yons.append((hk, yon))
+                if hk == "15KB" and yon == "119":
+                    return [
+                        {
+                            "HAT_ID": 151,
+                            "GUZERGAH_GUZERGAH_KODU": "15KB_G_D0",
+                            "GUZERGAH_SEGMENT_SIRA": 1,
+                            "DURAK_ID": 501,
+                            "DURAK_DURAK_KODU": "260211",
+                            "DURAK_ADI": "KAVACIK",
+                        },
+                        {
+                            "HAT_ID": 151,
+                            "GUZERGAH_GUZERGAH_KODU": "15KB_G_D6642",
+                            "GUZERGAH_SEGMENT_SIRA": 1,
+                            "DURAK_ID": 501,
+                            "DURAK_DURAK_KODU": "260211",
+                            "DURAK_ADI": "KAVACIK",
+                        },
+                    ]
+                if hk == "15TY" and yon == "120":
+                    return [
+                        {
+                            "HAT_ID": 152,
+                            "GUZERGAH_GUZERGAH_KODU": "15TY_D_D0",
+                            "GUZERGAH_SEGMENT_SIRA": 1,
+                            "DURAK_ID": 601,
+                            "DURAK_DURAK_KODU": "260211",
+                            "DURAK_ADI": "KAVACIK",
+                        },
+                        {
+                            "HAT_ID": 152,
+                            "GUZERGAH_GUZERGAH_KODU": "15TY_D_D0",
+                            "GUZERGAH_SEGMENT_SIRA": 2,
+                            "DURAK_ID": 602,
+                            "DURAK_DURAK_KODU": "260212",
+                            "DURAK_ADI": "ÇAVUŞBAŞI",
+                        },
+                        {
+                            "HAT_ID": 152,
+                            "GUZERGAH_GUZERGAH_KODU": "15TY_D_D2886",
+                            "GUZERGAH_SEGMENT_SIRA": 1,
+                            "DURAK_ID": 601,
+                            "DURAK_DURAK_KODU": "260211",
+                            "DURAK_ADI": "KAVACIK",
+                        },
+                    ]
+                return []
+            return []
+
+        assert client._route_stops_cache == {}
+        with (
+            patch.object(client, "_ntc_call", side_effect=mock_ntc),
+            patch.object(client, "ensure_fleet_fresh", AsyncMock()),
+        ):
+            arrs = await client.get_stop_arrivals("260211")
+
+        assert len(arrs) == 2
+        # 1. Real YBS `tahmintipi` parsed into scheduled / live
+        assert arrs[0].prediction_type == "scheduled"
+        assert arrs[1].prediction_type == "live"
+        # 2. Cold stop-arrivals warmed both routes across YON=119 (G) and YON=120 (D)
+        assert ("15KB", "119") in queried_yons and ("15KB", "120") in queried_yons
+        assert ("15TY", "119") in queried_yons and ("15TY", "120") in queried_yons
+        # 3. 15KB_G_D6642 identical to 15KB_G_D0 -> False; 15TY_D_D2886 (inbound YON=120) divergent -> True
+        assert arrs[0].is_true_depar is False
+        assert arrs[1].is_true_depar is True
+        assert client._route_stops_cache["15TY"].by_durak_id[602] == ("260212", "ÇAVUŞBAŞI")

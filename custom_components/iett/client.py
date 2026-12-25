@@ -881,10 +881,19 @@ class IettClient:
                     else:
                         is_true_depar = None
 
-                    pred_raw = (
-                        item.get("predictionType")
-                        if item.get("predictionType") is not None
-                        else item.get("type")
+                    pred_raw = next(
+                        (
+                            item[k]
+                            for k in (
+                                "tahmintipi",
+                                "tahmin_tipi",
+                                "predictionType",
+                                "prediction_type",
+                                "type",
+                            )
+                            if item.get(k) is not None
+                        ),
+                        None,
                     )
                     prediction_type = _parse_prediction_type(pred_raw)
 
@@ -921,6 +930,43 @@ class IettClient:
             _LOGGER.debug(
                 "NTCAPI stop-arrivals failed for %s (%s); falling back to HTML", clean_dcode, exc
             )
+
+        # 1b. Bounded route-stops warm (max 2 cold routes with unclassified non-canonical depars)
+        ranked_for_depar = sorted(
+            arrivals,
+            key=lambda a: (
+                a.eta_minutes is None,
+                a.eta_minutes if a.eta_minutes is not None else 9999,
+            ),
+        )
+        cold_depar_routes: list[str] = []
+        for arr in ranked_for_depar:
+            if len(cold_depar_routes) >= 2:
+                break
+            if (
+                arr.data_source == "ntcapi_ybs"
+                and arr.depar_code is not None
+                and arr.is_true_depar is None
+                and arr.route_code
+                and arr.route_code not in cold_depar_routes
+            ):
+                cold_depar_routes.append(arr.route_code)
+
+        if cold_depar_routes:
+            await asyncio.gather(
+                *(self.get_route_stops(rc) for rc in cold_depar_routes),
+                return_exceptions=True,
+            )
+            now_after_warm = time.monotonic()
+            for arr in arrivals:
+                if arr.is_true_depar is None and arr.route_variant:
+                    warmed_rs = self._route_stops_cache.get(arr.route_code)
+                    if (
+                        warmed_rs is not None
+                        and (now_after_warm - warmed_rs.cached_mono) < ROUTE_STOPS_CACHE_TTL
+                        and arr.route_variant in warmed_rs.true_depar_by_variant
+                    ):
+                        arr.is_true_depar = warmed_rs.true_depar_by_variant[arr.route_variant]
 
         # 2. Fallback to HTML if NTCAPI returned nothing
         if not arrivals:
@@ -1071,53 +1117,71 @@ class IettClient:
             self._route_stops_cache.move_to_end(hk)
             return cached
 
-        try:
-            res = await self._ntc_call(
+        res_119, res_120 = await asyncio.gather(
+            self._ntc_call(
                 "mainGetRoute",
                 {"HATYONETIM.GUZERGAH.YON": "119", "HATYONETIM.HAT.HAT_KODU": hk},
-            )
-        except Exception:  # noqa: BLE001
-            return None
-
-        if not isinstance(res, list) or not res:
+            ),
+            self._ntc_call(
+                "mainGetRoute",
+                {"HATYONETIM.GUZERGAH.YON": "120", "HATYONETIM.HAT.HAT_KODU": hk},
+            ),
+            return_exceptions=True,
+        )
+        rows_g = res_119 if isinstance(res_119, list) else []
+        rows_d = res_120 if isinstance(res_120, list) else []
+        if not rows_g and not rows_d:
             return None
 
         hat_id: int | None = None
         by_durak_id: dict[int, tuple[str, str]] = {}
         rows_by_variant: dict[str, list[tuple[int, str, str]]] = {}
 
-        for item in res:
-            if not isinstance(item, dict):
-                continue
-            if hat_id is None and item.get("HAT_ID") is not None:
-                try:
-                    hat_id = int(item["HAT_ID"])
-                except (ValueError, TypeError):
-                    pass
+        def _ingest_direction_rows(
+            direction_rows: list[Any], *, skip_variants: set[str] | None = None
+        ) -> None:
+            nonlocal hat_id
+            for item in direction_rows:
+                if not isinstance(item, dict):
+                    continue
+                if hat_id is None and item.get("HAT_ID") is not None:
+                    try:
+                        hat_id = int(item["HAT_ID"])
+                    except (ValueError, TypeError):
+                        pass
 
-            stop_code = str(item.get("DURAK_DURAK_KODU") or item.get("DURAK_KODU") or "").strip()
-            stop_name = str(item.get("DURAK_ADI") or "").strip()
+                variant_code = str(item.get("GUZERGAH_GUZERGAH_KODU") or "").strip().upper()
+                if skip_variants is not None and variant_code and variant_code in skip_variants:
+                    continue
 
-            raw_durak_id = (
-                item.get("DURAK_ID")
-                if item.get("DURAK_ID") is not None
-                else item.get("DURAK_DURAK_ID")
-            )
-            if raw_durak_id is not None and stop_code:
-                try:
-                    by_durak_id[int(raw_durak_id)] = (stop_code, stop_name)
-                except (ValueError, TypeError):
-                    pass
+                stop_code = str(
+                    item.get("DURAK_DURAK_KODU") or item.get("DURAK_KODU") or ""
+                ).strip()
+                stop_name = str(item.get("DURAK_ADI") or "").strip()
 
-            variant_code = str(item.get("GUZERGAH_GUZERGAH_KODU") or "").strip().upper()
-            if variant_code:
-                try:
-                    raw_sira = int(item.get("GUZERGAH_SEGMENT_SIRA"))
-                except (ValueError, TypeError):
-                    raw_sira = 999999
-                rows_by_variant.setdefault(variant_code, []).append(
-                    (raw_sira, stop_code, stop_name)
+                raw_durak_id = (
+                    item.get("DURAK_ID")
+                    if item.get("DURAK_ID") is not None
+                    else item.get("DURAK_DURAK_ID")
                 )
+                if raw_durak_id is not None and stop_code:
+                    try:
+                        by_durak_id[int(raw_durak_id)] = (stop_code, stop_name)
+                    except (ValueError, TypeError):
+                        pass
+
+                if variant_code:
+                    try:
+                        raw_sira = int(item.get("GUZERGAH_SEGMENT_SIRA"))
+                    except (ValueError, TypeError):
+                        raw_sira = 999999
+                    rows_by_variant.setdefault(variant_code, []).append(
+                        (raw_sira, stop_code, stop_name)
+                    )
+
+        _ingest_direction_rows(rows_g)
+        seen_from_119 = set(rows_by_variant.keys())
+        _ingest_direction_rows(rows_d, skip_variants=seen_from_119)
 
         if hat_id is not None:
             if len(self._hat_id_cache) >= 200 and hk not in self._hat_id_cache:
