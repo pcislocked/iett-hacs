@@ -190,6 +190,10 @@ class IettCard extends HTMLElement {
           plate: v.plaka || v.plate || null,
           distance_to_stop_m: v.dist_stop ?? v.distance_to_stop_m ?? null,
           amenities: v.amenities || {},
+          route_variant: v.route_variant || null,
+          depar_code: v.depar_code || null,
+          is_true_depar: v.is_true_depar ?? null,
+          prediction_type: v.prediction_type || null,
         })),
       };
       return true;
@@ -199,6 +203,7 @@ class IettCard extends HTMLElement {
         route_code: attrs.route_code || this._config.route_code || "",
         active_buses: attrs.buses ? attrs.buses.length : stateObj.state,
         announcements: attrs.announcements || [],
+        announcements_degraded: Boolean(attrs.announcements_degraded),
         schedule: attrs.upcoming_departures || [],
       };
       return true;
@@ -532,6 +537,13 @@ class IettCard extends HTMLElement {
           if (am.wifi) amIcons.push('<span role="img" aria-label="Ücretsiz WiFi">📶</span>');
           if (am.usb) amIcons.push('<span role="img" aria-label="USB Şarj">🔌</span>');
           if (am.accessible) amIcons.push('<span role="img" aria-label="Engelli Rampası">♿</span>');
+          if (am.bicycle) amIcons.push('<span role="img" aria-label="Bisiklet Aparatı">🚲</span>');
+
+          const deparBadge =
+            arr.depar_code && arr.is_true_depar !== false
+              ? '<span class="header-badge" style="background: rgba(245, 158, 11, 0.18); color: #f59e0b; font-weight: 700;">DEPAR</span>'
+              : "";
+          const predLabel = arr.prediction_type === "scheduled" ? "<span>Planlı</span>" : "";
 
           const pillTitle = absText ? `Tahmini Varış Saati: ${escapeHtml(absText)}` : "";
 
@@ -540,10 +552,11 @@ class IettCard extends HTMLElement {
               <div class="arrival-left">
                 <span class="badge-route">${escapeHtml(arr.route_code)}</span>
                 <div class="arrival-info">
-                  <span class="arrival-dest">${escapeHtml(arr.destination)}</span>
+                  <span class="arrival-dest">${escapeHtml(arr.destination)}${deparBadge ? ` ${deparBadge}` : ""}</span>
                   <div class="arrival-meta">
                     ${kapiPlate ? `<span>${escapeHtml(kapiPlate)}</span>` : ""}
                     ${distText ? `<span>${escapeHtml(distText)}</span>` : ""}
+                    ${predLabel}
                     ${amIcons.length ? `<span class="amenity-chip">${amIcons.join(" ")}</span>` : ""}
                   </div>
                 </div>
@@ -587,6 +600,8 @@ class IettCard extends HTMLElement {
           ⚠️ <strong>Duyuru:</strong> ${escapeHtml(announcements[0].message)}
         </div>
       `;
+    } else if (data?.announcements_degraded) {
+      annHtml = `<div class="alert-box">⚠️ Duyuru servisine şu an ulaşılamıyor</div>`;
     }
 
     let depHtml = "";

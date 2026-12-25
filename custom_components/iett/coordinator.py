@@ -184,6 +184,8 @@ class IettEntryCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 amenities_parts.append("USB")
             if arr.amenities.accessible:
                 amenities_parts.append("Engelli")
+            if arr.amenities.bicycle:
+                amenities_parts.append("Bisiklet")
 
             arrival_time = format_eta_mmss(arr.eta_minutes, arr.last_seen_ts, eta_raw=arr.eta_raw)
             processed.append(
@@ -206,6 +208,12 @@ class IettEntryCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "amenities": arr.amenities.to_dict(),
                     "amenities_summary": ", ".join(amenities_parts) or None,
                     "last_seen_ts": arr.last_seen_ts,
+                    "route_variant": arr.route_variant,
+                    "depar_code": arr.depar_code,
+                    "is_true_depar": arr.is_true_depar,
+                    "prediction_type": arr.prediction_type,
+                    "stop_order": arr.stop_order,
+                    "data_source": arr.data_source,
                 }
             )
 
@@ -232,13 +240,14 @@ class IettEntryCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         buses: list[Any] = []
         schedule: list[ScheduledDeparture] = []
         announcements: list[Any] = []
+        ann_degraded = False
 
         if inc_buses:
             buses = await self.client.get_route_buses(hat_kodu)
         if inc_sched:
             schedule = await self.client.get_route_schedule(hat_kodu)
         if inc_ann:
-            announcements = await self.client.get_announcements(hat_kodu)
+            announcements, ann_degraded = await self.client.get_announcements_with_status(hat_kodu)
 
         # Depar filtering for schedule
         depar_mode = self.entry.data.get(CONF_DEPAR_MODE, "all")
@@ -247,7 +256,7 @@ class IettEntryCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         filtered_schedule: list[ScheduledDeparture] = []
         for s in schedule:
             if depar_mode == DEPAR_MODE_BASE_ONLY:
-                if s.route_variant.endswith("_D0") or not s.route_variant:
+                if s.route_variant.upper().endswith(("_D0", "_G0")) or not s.route_variant:
                     filtered_schedule.append(s)
             elif depar_mode == DEPAR_MODE_SELECTED:
                 if s.route_variant in selected_depars:
@@ -296,6 +305,33 @@ class IettEntryCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             diff_min = target[0] - cur_min if future else (1440 - cur_min + target[0])
             return (diff_min, target[1])
 
+        def _dep_sort_key(dep: ScheduledDeparture) -> tuple[int, int, str]:
+            offset = 9999
+            if dep.departure_time and ":" in dep.departure_time:
+                try:
+                    h, m = map(int, dep.departure_time.split(":")[:2])
+                    dep_min = h * 60 + m
+                    offset = dep_min - cur_min if dep_min >= cur_min else (1440 - cur_min + dep_min)
+                except (ValueError, TypeError):
+                    pass
+            is_non_base = (
+                0
+                if (not dep.route_variant or dep.route_variant.upper().endswith(("_D0", "_G0")))
+                else 1
+            )
+            return (offset, is_non_base, dep.direction.upper())
+
+        upcoming_departures: list[dict[str, Any]] = []
+        seen_dep_pairs: set[tuple[str, str]] = set()
+        for dep in sorted(active_schedule, key=_dep_sort_key):
+            pair = (dep.direction.upper(), dep.departure_time)
+            if pair in seen_dep_pairs:
+                continue
+            seen_dep_pairs.add(pair)
+            upcoming_departures.append(dep.to_dict())
+            if len(upcoming_departures) >= 10:
+                break
+
         dep_g_min, dep_g_time = next_dep("G")
         dep_d_min, dep_d_time = next_dep("D")
 
@@ -308,12 +344,13 @@ class IettEntryCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "buses": [b.to_dict() for b in buses[:40]],
             "announcements": [a.to_dict() for a in announcements[:10]],
             "announcement_count": len(announcements),
+            "announcements_degraded": ann_degraded,
             "has_alert": len(announcements) > 0,
             "next_dep_g_min": dep_g_min,
             "next_dep_g_time": dep_g_time,
             "next_dep_d_min": dep_d_min,
             "next_dep_d_time": dep_d_time,
-            "upcoming_departures": [s.to_dict() for s in filtered_schedule[:10]],
+            "upcoming_departures": upcoming_departures,
         }
 
     async def _update_vehicle(self) -> dict[str, Any]:

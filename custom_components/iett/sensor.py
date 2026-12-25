@@ -427,6 +427,12 @@ class IettStopGeneralSensor(CoordinatorEntity[IettEntryCoordinator], SensorEntit
         out: dict[str, Any] = {
             "kapino": veh.get("kapino"),
             "destination": veh.get("destination"),
+            "route_variant": veh.get("route_variant"),
+            "depar_code": veh.get("depar_code"),
+            "is_true_depar": veh.get("is_true_depar"),
+            "prediction_type": veh.get("prediction_type"),
+            "stop_order": veh.get("stop_order"),
+            "data_source": veh.get("data_source"),
         }
         if ATTR_OPT_HATNO in selected:
             out[ATTR_OPT_HATNO] = veh.get(ATTR_OPT_HATNO)
@@ -524,6 +530,12 @@ class IettStopVehicleObjectSensor(CoordinatorEntity[IettEntryCoordinator], Senso
             "kapino": veh.get("kapino"),
             "destination": veh.get("destination"),
             "last_seen_ts": veh.get("last_seen_ts"),
+            "route_variant": veh.get("route_variant"),
+            "depar_code": veh.get("depar_code"),
+            "is_true_depar": veh.get("is_true_depar"),
+            "prediction_type": veh.get("prediction_type"),
+            "stop_order": veh.get("stop_order"),
+            "data_source": veh.get("data_source"),
         }
         if ATTR_OPT_HATNO in selected:
             out[ATTR_OPT_HATNO] = veh.get(ATTR_OPT_HATNO)

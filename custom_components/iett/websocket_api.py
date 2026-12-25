@@ -85,6 +85,12 @@ async def ws_get_stop_board(
                 "speed_kmh": arr.speed_kmh,
                 "distance_to_stop_m": dist_m,
                 "amenities": arr.amenities.to_dict(),
+                "route_variant": arr.route_variant,
+                "depar_code": arr.depar_code,
+                "is_true_depar": arr.is_true_depar,
+                "prediction_type": arr.prediction_type,
+                "stop_order": arr.stop_order,
+                "data_source": arr.data_source,
             }
         )
 
@@ -122,7 +128,7 @@ async def ws_get_route_board(
     try:
         buses = await client.get_route_buses(hat_kodu)
         schedule = await client.get_route_schedule(hat_kodu)
-        announcements = await client.get_announcements(hat_kodu)
+        announcements, ann_degraded = await client.get_announcements_with_status(hat_kodu)
     except IettApiError as exc:
         connection.send_error(msg["id"], "api_error", str(exc))
         return
@@ -135,6 +141,7 @@ async def ws_get_route_board(
             "buses": [b.to_dict() for b in buses[:40]],
             "schedule": [s.to_dict() for s in schedule[:30]],
             "announcements": [a.to_dict() for a in announcements[:10]],
+            "announcements_degraded": ann_degraded,
         },
     )
 

@@ -142,22 +142,23 @@ class IettConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         if user_input is not None:
             query = user_input.get("stop_query", "").strip()
-            if not query:
+            clean_query = query.lstrip("#").strip()
+            if not clean_query:
                 errors["base"] = "invalid_stop_query"
-            elif re.match(r"^\d{6}$", query):
-                # Exact 6-digit code entered
-                self._selected_stop_code = query
+            elif re.match(r"^\d{4,10}$", clean_query):
+                # Direct numeric stop code (4-10 digits, optional leading '#')
+                self._selected_stop_code = clean_query
                 try:
-                    self._selected_stop_meta = await client.get_stop_metadata(query)
-                    self._available_routes = await client.get_routes_at_stop(query)
+                    self._selected_stop_meta = await client.get_stop_metadata(clean_query)
+                    self._available_routes = await client.get_routes_at_stop(clean_query)
                     return await self.async_step_stop_config()
                 except Exception as exc:  # noqa: BLE001
-                    _LOGGER.warning("Failed to fetch stop %s: %s", query, exc)
+                    _LOGGER.warning("Failed to fetch stop %s: %s", clean_query, exc)
                     errors["base"] = "stop_fetch_failed"
             else:
                 # Text query — search stops
                 try:
-                    self._stop_results = await client.search_stops(query)
+                    self._stop_results = await client.search_stops(clean_query)
                     if not self._stop_results:
                         errors["base"] = "no_stops_found"
                     elif len(self._stop_results) == 1:

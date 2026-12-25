@@ -98,6 +98,9 @@ def mock_client() -> MagicMock:
     client.get_announcements = AsyncMock(
         return_value=[Announcement(route_code="500T", message="Trafik yoğunluğu")]
     )
+    client.get_announcements_with_status = AsyncMock(
+        return_value=([Announcement(route_code="500T", message="Trafik yoğunluğu")], False)
+    )
     client.get_vehicle_status = AsyncMock(
         return_value=BusPosition(
             kapino="C-1753",
