@@ -11,6 +11,8 @@ import json
 import logging
 import re
 import time
+from collections import OrderedDict
+from dataclasses import dataclass
 from typing import Any, cast
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape as xml_escape
@@ -45,12 +47,22 @@ from .models import (
     _parse_amenity,
 )
 from .normalizers import (
+    clean_destination,
+    extract_depar_code,
     normalize_kapino,
     normalize_plate,
     parse_son_konum,
+    parse_ybs_timestamp_pair,
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+SOAP_THROTTLE_BACKOFF_SECONDS: float = 120.0
+MAX_PLATE_CACHE: int = 5000
+PLATE_CACHE_POS_TTL: float = 86400.0
+PLATE_CACHE_NEG_TTL: float = 900.0
+MAX_ROUTE_STOPS_CACHE: int = 100
+ROUTE_STOPS_CACHE_TTL: float = 86400.0
 
 _TEMPURI = "http://tempuri.org/"
 _SOAP_ENV = (
@@ -60,6 +72,106 @@ _SOAP_ENV = (
     ' xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">'
     "<soap:Body>{body}</soap:Body></soap:Envelope>"
 )
+
+
+@dataclass(slots=True)
+class _CachedRouteStops:
+    """Cached route stop topology and true-depar classification for a route."""
+
+    cached_mono: float
+    hat_id: int | None
+    by_durak_id: dict[int, tuple[str, str]]
+    by_variant_seq: dict[tuple[str, int], tuple[str, str]]
+    by_dir_canonical_seq: dict[tuple[str, int], tuple[str, str]]
+    true_depar_by_variant: dict[str, bool]
+
+
+def _extract_soap_json_sync(xml_text: str, result_tag: str) -> list[dict[str, Any]]:
+    """Extract and JSON-parse payload embedded inside SOAP XML (sync helper)."""
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return []
+    el = root.find(f".//{{{_TEMPURI}}}{result_tag}")
+    if el is None or not el.text:
+        return []
+    try:
+        data = json.loads(el.text)
+    except json.JSONDecodeError:
+        return []
+    return cast(list[dict[str, Any]], data) if isinstance(data, list) else []
+
+
+def _parse_station_detail_html(html: str) -> dict[str, Any]:
+    """Parse StationDetail HTML in a worker thread."""
+    soup = BeautifulSoup(html, "html.parser")
+    info: dict[str, Any] = {"district": None, "stop_type": None, "smart_stop": None}
+    tab = soup.find(id="info")
+    if tab:
+        for item in tab.find_all("div", class_="station-item"):
+            b_tag, p_tag = item.find("b"), item.find("p")
+            if b_tag and p_tag:
+                k, v = b_tag.get_text(strip=True), p_tag.get_text(strip=True)
+                if "İlçe" in k:
+                    info["district"] = v
+                elif "Fiziki Durum" in k:
+                    info["stop_type"] = v
+                elif "Akıllı Durak" in k:
+                    info["smart_stop"] = v == "VAR"
+    return info
+
+
+def _parse_routes_at_stop_html(html: str) -> list[str]:
+    """Parse GetRouteByStation HTML in a worker thread."""
+    soup = BeautifulSoup(html, "html.parser")
+    return sorted(
+        {
+            span.text.strip().upper()
+            for item in soup.select("div.line-item")
+            for span in item.select("a > span:first-child")
+            if span.text.strip()
+        }
+    )
+
+
+def _parse_stop_arrivals_html(html: str) -> list[Arrival]:
+    """Parse GetStationInfo HTML arrivals in a worker thread."""
+    soup = BeautifulSoup(html, "html.parser")
+    arrivals: list[Arrival] = []
+    for item in soup.select("div.line-item div.content:not(.content-header)"):
+        route_el = item.select_one("span")
+        b = item.select_one("b")
+        p = item.select_one("p")
+        if not route_el or not b or not p:
+            continue
+        route_code = route_el.text.strip().upper()
+        eta_m = re.search(r"(\d+)\s*dk", b.text)
+        eta_min = int(eta_m.group(1)) if eta_m else None
+        kapi_m = re.search(r"\b[A-Z]+-?\d+\b", item.get_text(" ", strip=True))
+        raw_dest = p.text.replace(b.text, "").strip()
+        arrivals.append(
+            Arrival(
+                route_code=route_code,
+                destination=clean_destination(raw_dest, route_code),
+                eta_minutes=eta_min,
+                eta_raw=b.text.strip(),
+                kapino=normalize_kapino(kapi_m.group(0)) if kapi_m else None,
+                data_source="iett_html",
+            )
+        )
+    return arrivals
+
+
+def _parse_prediction_type(raw: Any) -> str | None:
+    """Normalize upstream YBS prediction type flag (1 -> 'live', 0 -> 'scheduled')."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    s = str(raw).strip().lower()
+    if s in ("1", "live"):
+        return "live"
+    if s in ("0", "scheduled"):
+        return "scheduled"
+    return None
 
 
 def _parse_fleet_records(xml_text: str) -> dict[str, BusPosition]:
@@ -129,21 +241,159 @@ class IettClient:
         self._token: str | None = None
         self._token_expiry: float = 0.0
 
+        self._soap_backoff_until_mono: float = 0.0
+
         self._fleet_by_kapino: dict[str, BusPosition] = {}
         self._fleet_updated_mono: float = 0.0
+        self._fleet_last_full_mono: float = 0.0
+        self._fleet_last_harvest_mono: float = 0.0
+        self._fleet_is_full_snapshot: bool = False
+
+        self._plate_by_kapino: OrderedDict[str, tuple[str | None, float]] = OrderedDict()
+        self._route_stops_cache: OrderedDict[str, _CachedRouteStops] = OrderedDict()
 
         self._schedule_cache: dict[str, tuple[float, list[ScheduledDeparture]]] = {}
         self._announcements_cache: tuple[float, list[Announcement]] | None = None
+        self._announcements_degraded: bool = False
         self._stop_metadata_cache: dict[str, tuple[float, StopMetadata]] = {}
         self._routes_at_stop_cache: dict[str, tuple[float, list[str]]] = {}
         self._hat_id_cache: dict[str, int | None] = {}
+
+    # ------------------------------------------------------------------
+    # Bounded Cache & Fleet Freshness Helpers
+    # ------------------------------------------------------------------
+
+    def _cache_plate(self, kapino: str, plate: str | None) -> None:
+        """Store positive (24h) or negative None (15m) plate mapping in bounded LRU."""
+        norm_kapi = normalize_kapino(kapino)
+        if not norm_kapi:
+            return
+        norm_plate = normalize_plate(plate) if plate else None
+        ttl = PLATE_CACHE_POS_TTL if norm_plate else PLATE_CACHE_NEG_TTL
+        expires_at = time.monotonic() + ttl
+        self._plate_by_kapino[norm_kapi] = (norm_plate, expires_at)
+        self._plate_by_kapino.move_to_end(norm_kapi)
+        while len(self._plate_by_kapino) > MAX_PLATE_CACHE:
+            self._plate_by_kapino.popitem(last=False)
+
+    def _get_cached_plate(self, kapino: str) -> tuple[bool, str | None]:
+        """Return (is_fresh_hit, plate_or_none) from bounded plate cache."""
+        entry = self._plate_by_kapino.get(kapino)
+        if entry is None:
+            return (False, None)
+        plate, expires_at = entry
+        if time.monotonic() >= expires_at:
+            self._plate_by_kapino.pop(kapino, None)
+            return (False, None)
+        self._plate_by_kapino.move_to_end(kapino)
+        return (True, plate)
+
+    def _harvest_live_positions(self, positions: list[BusPosition]) -> None:
+        """Merge valid live Istanbul vehicle positions into RAM fleet without full snapshot reset."""
+        harvested = False
+        for pos in positions:
+            kapi = normalize_kapino(pos.kapino)
+            if not kapi:
+                continue
+            lat, lon = pos.latitude, pos.longitude
+            if lat is None or lon is None or not (40.5 <= lat <= 41.7 and 27.5 <= lon <= 30.2):
+                continue
+
+            existing = self._fleet_by_kapino.get(kapi)
+            merged_plate = pos.plate or (existing.plate if existing else None)
+            if merged_plate:
+                self._cache_plate(kapi, merged_plate)
+
+            if existing is not None:
+                self._fleet_by_kapino[kapi] = BusPosition(
+                    kapino=kapi,
+                    plate=merged_plate,
+                    latitude=lat,
+                    longitude=lon,
+                    speed=pos.speed if pos.speed is not None else existing.speed,
+                    operator=pos.operator or existing.operator,
+                    last_seen=pos.last_seen or existing.last_seen,
+                    route_code=pos.route_code or existing.route_code,
+                    route_name=pos.route_name or existing.route_name,
+                    direction=pos.direction or existing.direction,
+                    direction_letter=pos.direction_letter or existing.direction_letter,
+                    nearest_stop=pos.nearest_stop or existing.nearest_stop,
+                    stop_sequence=pos.stop_sequence
+                    if pos.stop_sequence is not None
+                    else existing.stop_sequence,
+                    route_variant=pos.route_variant or existing.route_variant,
+                    is_true_depar=pos.is_true_depar
+                    if pos.is_true_depar is not None
+                    else existing.is_true_depar,
+                    last_stop_code=pos.last_stop_code or existing.last_stop_code,
+                    last_stop_name=pos.last_stop_name or existing.last_stop_name,
+                    last_stop_passed_at=pos.last_stop_passed_at or existing.last_stop_passed_at,
+                    last_stop_passed_age_s=pos.last_stop_passed_age_s
+                    if pos.last_stop_passed_age_s is not None
+                    else existing.last_stop_passed_age_s,
+                )
+            else:
+                self._fleet_by_kapino[kapi] = BusPosition(
+                    kapino=kapi,
+                    plate=merged_plate,
+                    latitude=lat,
+                    longitude=lon,
+                    speed=pos.speed,
+                    operator=pos.operator,
+                    last_seen=pos.last_seen,
+                    route_code=pos.route_code,
+                    route_name=pos.route_name,
+                    direction=pos.direction,
+                    direction_letter=pos.direction_letter,
+                    nearest_stop=pos.nearest_stop,
+                    stop_sequence=pos.stop_sequence,
+                    route_variant=pos.route_variant,
+                    is_true_depar=pos.is_true_depar,
+                    last_stop_code=pos.last_stop_code,
+                    last_stop_name=pos.last_stop_name,
+                    last_stop_passed_at=pos.last_stop_passed_at,
+                    last_stop_passed_age_s=pos.last_stop_passed_age_s,
+                )
+            harvested = True
+
+        if harvested:
+            now = time.monotonic()
+            self._fleet_last_harvest_mono = now
+            if (
+                self._fleet_last_full_mono == 0.0
+                or (now - self._fleet_last_full_mono) >= FLEET_RAM_CACHE_TTL * 5
+            ):
+                self._fleet_is_full_snapshot = False
+
+    def get_fleet_meta(self) -> dict[str, Any]:
+        """Return RAM fleet health, freshness, SOAP backoff, and cache diagnostics."""
+        now = time.monotonic()
+        last_mono = max(
+            self._fleet_updated_mono,
+            self._fleet_last_full_mono,
+            self._fleet_last_harvest_mono,
+        )
+        age_s = round(max(0.0, now - last_mono), 1) if last_mono > 0 else None
+        backoff_rem = round(max(0.0, self._soap_backoff_until_mono - now), 1)
+        return {
+            "bus_count": len(self._fleet_by_kapino),
+            "is_full_snapshot": self._fleet_is_full_snapshot,
+            "age_seconds": age_s,
+            "stale": bool(age_s is None or age_s > 1800),
+            "soap_backoff_remaining_s": backoff_rem,
+            "plate_cache_size": len(self._plate_by_kapino),
+            "route_stops_cached_routes": len(self._route_stops_cache),
+        }
 
     # ------------------------------------------------------------------
     # HTTP and SOAP Helpers
     # ------------------------------------------------------------------
 
     async def _soap_post(self, url: str, body: str, action: str) -> str:
-        """Execute a SOAP POST request and return raw XML response."""
+        """Execute a SOAP POST request with shared CA Layer7 throttle backoff."""
+        if time.monotonic() < self._soap_backoff_until_mono:
+            raise IettApiError("SOAP gateway in rate-limit backoff")
+
         envelope = _SOAP_ENV.format(body=body)
         headers = {
             "Content-Type": "text/xml; charset=utf-8",
@@ -157,8 +407,18 @@ class IettClient:
                 headers=headers,
                 timeout=aiohttp.ClientTimeout(total=20),
             ) as resp:
-                resp.raise_for_status()
-                return await resp.text()
+                text = await resp.text()
+                if resp.status == 429 or (
+                    resp.status >= 500
+                    and ("Policy Falsified" in text or "Rate limit exceeded" in text)
+                ):
+                    self._soap_backoff_until_mono = time.monotonic() + SOAP_THROTTLE_BACKOFF_SECONDS
+                    raise IettApiError(f"SOAP rate limited ({resp.status})")
+                if resp.status >= 400:
+                    resp.raise_for_status()
+                return text
+        except IettApiError:
+            raise
         except Exception as exc:
             raise IettApiError(f"SOAP POST to {url} failed: {exc}") from exc
 
@@ -191,18 +451,7 @@ class IettClient:
 
     def _extract_soap_json(self, xml_text: str, result_tag: str) -> list[dict[str, Any]]:
         """Extract and JSON-parse payload embedded inside SOAP XML."""
-        try:
-            root = ET.fromstring(xml_text)
-        except ET.ParseError:
-            return []
-        el = root.find(f".//{{{_TEMPURI}}}{result_tag}")
-        if el is None or not el.text:
-            return []
-        try:
-            data = json.loads(el.text)
-        except json.JSONDecodeError:
-            return []
-        return cast(list[dict[str, Any]], data) if isinstance(data, list) else []
+        return _extract_soap_json_sync(xml_text, result_tag)
 
     # ------------------------------------------------------------------
     # NTCAPI OAuth2 and Service Calls
@@ -349,8 +598,14 @@ class IettClient:
                 raise IettApiError(f"Fleet fetch failed: {exc}") from exc
 
             new_dict = await asyncio.to_thread(_parse_fleet_records, xml)
+            now = time.monotonic()
             self._fleet_by_kapino = new_dict
-            self._fleet_updated_mono = time.monotonic()
+            self._fleet_updated_mono = now
+            self._fleet_last_full_mono = now
+            self._fleet_is_full_snapshot = True
+            for kapi, bus in new_dict.items():
+                if bus.plate:
+                    self._cache_plate(kapi, bus.plate)
             return len(self._fleet_by_kapino)
 
     async def get_root_status(self) -> RootStatus:
@@ -461,7 +716,7 @@ class IettClient:
                     f'<GetDurak_json xmlns="http://tempuri.org/"><DurakKodu>{safe_dcode}</DurakKodu></GetDurak_json>',
                     '"http://tempuri.org/GetDurak_json"',
                 )
-                recs = self._extract_soap_json(xml, "GetDurak_jsonResult")
+                recs = await asyncio.to_thread(_extract_soap_json_sync, xml, "GetDurak_jsonResult")
                 return recs[0] if recs else None
             except Exception:  # noqa: BLE001
                 return None
@@ -471,21 +726,7 @@ class IettClient:
                 html = await self._get_text(
                     f"{IETT_REST_BASE}/StationDetail", params={"dkod": clean_dcode}
                 )
-                soup = BeautifulSoup(html, "html.parser")
-                info: dict[str, Any] = {"district": None, "stop_type": None, "smart_stop": None}
-                tab = soup.find(id="info")
-                if tab:
-                    for item in tab.find_all("div", class_="station-item"):
-                        b_tag, p_tag = item.find("b"), item.find("p")
-                        if b_tag and p_tag:
-                            k, v = b_tag.get_text(strip=True), p_tag.get_text(strip=True)
-                            if "İlçe" in k:
-                                info["district"] = v
-                            elif "Fiziki Durum" in k:
-                                info["stop_type"] = v
-                            elif "Akıllı Durak" in k:
-                                info["smart_stop"] = v == "VAR"
-                return info
+                return await asyncio.to_thread(_parse_station_detail_html, html)
             except Exception:  # noqa: BLE001
                 return {"district": None, "stop_type": None, "smart_stop": None}
 
@@ -564,15 +805,7 @@ class IettClient:
                 f"{IETT_REST_BASE}/tr/RouteStation/GetRouteByStation",
                 params={"dcode": clean_dcode, "langid": "1"},
             )
-            soup = BeautifulSoup(html, "html.parser")
-            routes = sorted(
-                {
-                    span.text.strip().upper()
-                    for item in soup.select("div.line-item")
-                    for span in item.select("a > span:first-child")
-                    if span.text.strip()
-                }
-            )
+            routes = await asyncio.to_thread(_parse_routes_at_stop_html, html)
         except Exception as exc:
             _LOGGER.warning("Failed to get routes at stop %s: %s", clean_dcode, exc)
             routes = []
@@ -599,14 +832,16 @@ class IettClient:
             }
             raw = await self._ntc_call("ybs", payload)
             if isinstance(raw, list):
+                now_mono = time.monotonic()
                 for item in raw:
                     if not isinstance(item, dict):
                         continue
                     route_code = str(item.get("hatkodu") or "").strip().upper()
                     if not route_code:
                         continue
-                    destination = re.sub(
-                        r"\s+", " ", str(item.get("hattip") or item.get("hatadi") or "").strip()
+                    destination = clean_destination(
+                        item.get("hattip") or item.get("hatadi") or "",
+                        route_code,
                     )
                     try:
                         dakika = int(item.get("dakika")) if item.get("dakika") is not None else None
@@ -625,7 +860,43 @@ class IettClient:
                         wifi=_parse_amenity(item.get("wifi")),
                         ac=_parse_amenity(item.get("klima")),
                         accessible=_parse_amenity(item.get("engelli")),
+                        bicycle=_parse_amenity(item.get("bisiklet")),
                     )
+
+                    route_variant_raw = str(item.get("guzergah") or "").strip().upper()
+                    route_variant = route_variant_raw or None
+                    depar_code = extract_depar_code(route_variant)
+
+                    is_true_depar: bool | None
+                    cached_rs = self._route_stops_cache.get(route_code)
+                    if (
+                        cached_rs is not None
+                        and (now_mono - cached_rs.cached_mono) < ROUTE_STOPS_CACHE_TTL
+                        and route_variant
+                        and route_variant in cached_rs.true_depar_by_variant
+                    ):
+                        is_true_depar = cached_rs.true_depar_by_variant[route_variant]
+                    elif depar_code is None:
+                        is_true_depar = False
+                    else:
+                        is_true_depar = None
+
+                    pred_raw = (
+                        item.get("predictionType")
+                        if item.get("predictionType") is not None
+                        else item.get("type")
+                    )
+                    prediction_type = _parse_prediction_type(pred_raw)
+
+                    try:
+                        stop_order = (
+                            int(item.get("stopOrder"))
+                            if item.get("stopOrder") is not None
+                            else None
+                        )
+                    except (ValueError, TypeError):
+                        stop_order = None
+
                     arrivals.append(
                         Arrival(
                             route_code=route_code,
@@ -638,6 +909,12 @@ class IettClient:
                             speed_kmh=hiz,
                             last_seen_ts=item.get("son_konum_saati") or None,
                             amenities=amenities,
+                            route_variant=route_variant,
+                            depar_code=depar_code,
+                            is_true_depar=is_true_depar,
+                            prediction_type=prediction_type,
+                            stop_order=stop_order,
+                            data_source="ntcapi_ybs",
                         )
                     )
         except Exception as exc:
@@ -652,29 +929,11 @@ class IettClient:
                     f"{IETT_REST_BASE}/tr/RouteStation/GetStationInfo",
                     params={"dcode": clean_dcode, "langid": "1"},
                 )
-                soup = BeautifulSoup(html, "html.parser")
-                for item in soup.select("div.line-item div.content:not(.content-header)"):
-                    route_el = item.select_one("span")
-                    b = item.select_one("b")
-                    p = item.select_one("p")
-                    if not route_el or not b or not p:
-                        continue
-                    eta_m = re.search(r"(\d+)\s*dk", b.text)
-                    eta_min = int(eta_m.group(1)) if eta_m else None
-                    kapi_m = re.search(r"\b[A-Z]+-?\d+\b", item.get_text(" ", strip=True))
-                    arrivals.append(
-                        Arrival(
-                            route_code=route_el.text.strip().upper(),
-                            destination=p.text.replace(b.text, "").strip(),
-                            eta_minutes=eta_min,
-                            eta_raw=b.text.strip(),
-                            kapino=normalize_kapino(kapi_m.group(0)) if kapi_m else None,
-                        )
-                    )
+                arrivals = await asyncio.to_thread(_parse_stop_arrivals_html, html)
             except Exception as exc:
                 _LOGGER.warning("HTML fallback failed for %s: %s", clean_dcode, exc)
 
-        # 3. Enrich with in-memory RAM fleet data (plate, coords, speed)
+        # 3. Enrich with in-memory RAM fleet data and bounded plate cache
         try:
             await self.ensure_fleet_fresh()
         except Exception:  # noqa: BLE001
@@ -690,6 +949,79 @@ class IettClient:
                     arr.lon = bus.longitude
                 if arr.speed_kmh is None and bus.speed is not None:
                     arr.speed_kmh = bus.speed
+            if arr.kapino and not arr.plate:
+                hit, cached_plate = self._get_cached_plate(arr.kapino)
+                if hit and cached_plate:
+                    arr.plate = cached_plate
+
+        # 4. Bounded missing-plate lookup for up to 2 top arrivals (by eta_minutes)
+        ranked_arrivals = sorted(
+            arrivals,
+            key=lambda a: (
+                a.eta_minutes is None,
+                a.eta_minutes if a.eta_minutes is not None else 9999,
+            ),
+        )
+        lookup_kapinos: list[str] = []
+        seen_lookup: set[str] = set()
+        for arr in ranked_arrivals:
+            if len(lookup_kapinos) >= 2:
+                break
+            if not arr.kapino or arr.plate is not None or arr.kapino in seen_lookup:
+                continue
+            hit, _ = self._get_cached_plate(arr.kapino)
+            if not hit:
+                seen_lookup.add(arr.kapino)
+                lookup_kapinos.append(arr.kapino)
+
+        if lookup_kapinos:
+            lookup_results = await asyncio.gather(
+                *(self._fetch_ntc_bus_location(k) for k in lookup_kapinos),
+                return_exceptions=True,
+            )
+            fetched_by_kapi: dict[str, dict[str, Any]] = {}
+            for kapi, res in zip(lookup_kapinos, lookup_results, strict=True):
+                if isinstance(res, dict):
+                    fetched_by_kapi[kapi] = res
+                    if res.get("plate"):
+                        self._cache_plate(kapi, res["plate"])
+                    else:
+                        self._cache_plate(kapi, None)
+                else:
+                    self._cache_plate(kapi, None)
+
+            for arr in arrivals:
+                if arr.kapino and arr.kapino in fetched_by_kapi:
+                    info = fetched_by_kapi[arr.kapino]
+                    if not arr.plate and info.get("plate"):
+                        arr.plate = info["plate"]
+                    if arr.lat is None and info.get("latitude") is not None:
+                        arr.lat = info["latitude"]
+                        arr.lon = info["longitude"]
+                    if arr.speed_kmh is None and info.get("speed") is not None:
+                        arr.speed_kmh = info["speed"]
+
+        # 5. Harvest live YBS positions with coordinates into RAM fleet cache
+        harvest_candidates = [
+            BusPosition(
+                kapino=arr.kapino,
+                plate=arr.plate,
+                latitude=arr.lat,
+                longitude=arr.lon,
+                speed=arr.speed_kmh,
+                last_seen=arr.last_seen_ts or "",
+                route_code=arr.route_code,
+                route_variant=arr.route_variant,
+                is_true_depar=arr.is_true_depar,
+            )
+            for arr in arrivals
+            if arr.data_source == "ntcapi_ybs"
+            and arr.kapino
+            and arr.lat is not None
+            and arr.lon is not None
+        ]
+        if harvest_candidates:
+            self._harvest_live_positions(harvest_candidates)
 
         return arrivals
 
@@ -727,28 +1059,140 @@ class IettClient:
                 results.append(RouteSearchResult(hat_kodu=hk, name=nm))
         return results
 
-    async def _get_hat_id(self, hat_kodu: str) -> int | None:
-        """Resolve numeric internal HAT_ID for a route code."""
+    async def get_route_stops(self, hat_kodu: str) -> _CachedRouteStops | None:
+        """Fetch and cache bounded RAM route stop topology and true-depar flags."""
         hk = hat_kodu.upper().strip()
-        if hk in self._hat_id_cache:
-            return self._hat_id_cache[hk]
+        if not hk:
+            return None
+
+        now_mono = time.monotonic()
+        cached = self._route_stops_cache.get(hk)
+        if cached is not None and (now_mono - cached.cached_mono) < ROUTE_STOPS_CACHE_TTL:
+            self._route_stops_cache.move_to_end(hk)
+            return cached
 
         try:
             res = await self._ntc_call(
                 "mainGetRoute",
                 {"HATYONETIM.GUZERGAH.YON": "119", "HATYONETIM.HAT.HAT_KODU": hk},
             )
-            if isinstance(res, list):
-                for item in res:
-                    if item.get("HAT_ID"):
-                        val = int(item["HAT_ID"])
-                        if len(self._hat_id_cache) >= 200:
-                            self._hat_id_cache.pop(next(iter(self._hat_id_cache)))
-                        self._hat_id_cache[hk] = val
-                        return val
         except Exception:  # noqa: BLE001
-            pass
+            return None
 
+        if not isinstance(res, list) or not res:
+            return None
+
+        hat_id: int | None = None
+        by_durak_id: dict[int, tuple[str, str]] = {}
+        rows_by_variant: dict[str, list[tuple[int, str, str]]] = {}
+
+        for item in res:
+            if not isinstance(item, dict):
+                continue
+            if hat_id is None and item.get("HAT_ID") is not None:
+                try:
+                    hat_id = int(item["HAT_ID"])
+                except (ValueError, TypeError):
+                    pass
+
+            stop_code = str(item.get("DURAK_DURAK_KODU") or item.get("DURAK_KODU") or "").strip()
+            stop_name = str(item.get("DURAK_ADI") or "").strip()
+
+            raw_durak_id = (
+                item.get("DURAK_ID")
+                if item.get("DURAK_ID") is not None
+                else item.get("DURAK_DURAK_ID")
+            )
+            if raw_durak_id is not None and stop_code:
+                try:
+                    by_durak_id[int(raw_durak_id)] = (stop_code, stop_name)
+                except (ValueError, TypeError):
+                    pass
+
+            variant_code = str(item.get("GUZERGAH_GUZERGAH_KODU") or "").strip().upper()
+            if variant_code:
+                try:
+                    raw_sira = int(item.get("GUZERGAH_SEGMENT_SIRA"))
+                except (ValueError, TypeError):
+                    raw_sira = 999999
+                rows_by_variant.setdefault(variant_code, []).append(
+                    (raw_sira, stop_code, stop_name)
+                )
+
+        if hat_id is not None:
+            if len(self._hat_id_cache) >= 200 and hk not in self._hat_id_cache:
+                self._hat_id_cache.pop(next(iter(self._hat_id_cache)))
+            self._hat_id_cache[hk] = hat_id
+
+        by_variant_seq: dict[tuple[str, int], tuple[str, str]] = {}
+        by_dir_canonical_seq: dict[tuple[str, int], tuple[str, str]] = {}
+        variant_stop_tuples: dict[str, tuple[str, ...]] = {}
+        canonical_by_dir: dict[str, tuple[str, ...]] = {}
+
+        for variant_code, rows in rows_by_variant.items():
+            # Timsort is stable: preserves upstream order on duplicate leading GUZERGAH_SEGMENT_SIRA=1
+            rows.sort(key=lambda r: r[0])
+            stop_codes_seq: list[str] = []
+            parts = variant_code.split("_")
+            dir_letter = parts[1] if len(parts) > 1 and parts[1] in ("G", "D") else None
+            is_canonical = variant_code.endswith(("_D0", "_G0"))
+
+            for seq, (_raw_sira, sc, sn) in enumerate(rows, start=1):
+                if sc or sn:
+                    by_variant_seq[(variant_code, seq)] = (sc, sn)
+                    if is_canonical and dir_letter:
+                        if (dir_letter, seq) not in by_dir_canonical_seq or variant_code.endswith(
+                            "_D0"
+                        ):
+                            by_dir_canonical_seq[(dir_letter, seq)] = (sc, sn)
+                if sc:
+                    stop_codes_seq.append(sc)
+
+            stop_tuple = tuple(stop_codes_seq)
+            variant_stop_tuples[variant_code] = stop_tuple
+            if is_canonical and dir_letter and stop_tuple:
+                if dir_letter not in canonical_by_dir or variant_code.endswith("_D0"):
+                    canonical_by_dir[dir_letter] = stop_tuple
+
+        true_depar_by_variant: dict[str, bool] = {}
+        for variant_code, stop_tuple in variant_stop_tuples.items():
+            if variant_code.endswith(("_D0", "_G0")):
+                true_depar_by_variant[variant_code] = False
+            else:
+                parts = variant_code.split("_")
+                dir_letter = parts[1] if len(parts) > 1 and parts[1] in ("G", "D") else None
+                canon_tuple = canonical_by_dir.get(dir_letter) if dir_letter else None
+                if stop_tuple and canon_tuple and stop_tuple == canon_tuple:
+                    true_depar_by_variant[variant_code] = False
+                else:
+                    true_depar_by_variant[variant_code] = True
+
+        cached_stops = _CachedRouteStops(
+            cached_mono=time.monotonic(),
+            hat_id=hat_id,
+            by_durak_id=by_durak_id,
+            by_variant_seq=by_variant_seq,
+            by_dir_canonical_seq=by_dir_canonical_seq,
+            true_depar_by_variant=true_depar_by_variant,
+        )
+        self._route_stops_cache[hk] = cached_stops
+        self._route_stops_cache.move_to_end(hk)
+        while len(self._route_stops_cache) > MAX_ROUTE_STOPS_CACHE:
+            self._route_stops_cache.popitem(last=False)
+        return cached_stops
+
+    async def _get_hat_id(self, hat_kodu: str) -> int | None:
+        """Resolve numeric internal HAT_ID for a route code, reusing get_route_stops."""
+        hk = hat_kodu.upper().strip()
+        if hk in self._hat_id_cache:
+            return self._hat_id_cache[hk]
+
+        route_stops = await self.get_route_stops(hk)
+        if route_stops is not None and route_stops.hat_id is not None:
+            return route_stops.hat_id
+
+        if len(self._hat_id_cache) >= 200:
+            self._hat_id_cache.pop(next(iter(self._hat_id_cache)))
         self._hat_id_cache[hk] = None
         return None
 
@@ -773,14 +1217,16 @@ class IettClient:
                     f'<GetHatOtoKonum_json xmlns="http://tempuri.org/"><HatKodu>{safe_hat}</HatKodu></GetHatOtoKonum_json>',
                     '"http://tempuri.org/GetHatOtoKonum_json"',
                 )
-                recs = self._extract_soap_json(xml, "GetHatOtoKonum_jsonResult")
+                recs = await asyncio.to_thread(
+                    _extract_soap_json_sync, xml, "GetHatOtoKonum_jsonResult"
+                )
                 buses: list[BusPosition] = []
                 for r in recs:
                     kapi = normalize_kapino(r.get("kapino"))
                     if not kapi:
                         continue
-                    guzergah = str(r.get("guzergahkodu") or "")
-                    parts = guzergah.split("_")
+                    guzergah = str(r.get("guzergahkodu") or "").strip().upper()
+                    parts = guzergah.split("_") if guzergah else []
                     dir_letter = parts[1] if len(parts) > 1 and parts[1] in ("G", "D") else None
                     buses.append(
                         BusPosition(
@@ -793,16 +1239,22 @@ class IettClient:
                             direction=r.get("yon"),
                             direction_letter=dir_letter,
                             nearest_stop=r.get("yakinDurakKodu"),
+                            route_variant=guzergah or None,
                         )
                     )
                 return buses
             except Exception:  # noqa: BLE001
                 return []
 
-        async def fetch_ntc() -> list[BusPosition]:
-            hat_id = await self._get_hat_id(hk)
+        async def fetch_ntc() -> tuple[list[BusPosition], _CachedRouteStops | None]:
+            route_stops = await self.get_route_stops(hk)
+            hat_id = (
+                route_stops.hat_id
+                if route_stops is not None and route_stops.hat_id is not None
+                else self._hat_id_cache.get(hk)
+            )
             if not hat_id:
-                return []
+                return ([], route_stops)
             try:
                 payload = {
                     "method": "POST",
@@ -811,7 +1263,7 @@ class IettClient:
                 }
                 raw = await self._ntc_call("ybs", payload)
                 if not isinstance(raw, list):
-                    return []
+                    return ([], route_stops)
                 buses: list[BusPosition] = []
                 for r in raw:
                     if not isinstance(r, dict):
@@ -819,13 +1271,71 @@ class IettClient:
                     kapi = normalize_kapino(r.get("K_ARAC_KAPINUMARASI"))
                     if not kapi:
                         continue
-                    guzergah = str(r.get("K_GUZERGAH_GUZERGAHKODU") or "")
-                    parts = guzergah.split("_")
+                    guzergah = str(r.get("K_GUZERGAH_GUZERGAHKODU") or "").strip().upper()
+                    parts = guzergah.split("_") if guzergah else []
                     dir_letter = parts[1] if len(parts) > 1 and parts[1] in ("G", "D") else None
+                    if not dir_letter:
+                        raw_yon = str(r.get("YON") or r.get("K_GUZERGAH_YON") or "").strip().upper()
+                        if raw_yon in ("G", "D"):
+                            dir_letter = raw_yon
                     try:
-                        seq = int(r.get("H_GOREV_DURAK_GECIS_SIRANO"))
+                        seq = (
+                            int(r.get("H_GOREV_DURAK_GECIS_SIRANO"))
+                            if r.get("H_GOREV_DURAK_GECIS_SIRANO") is not None
+                            else None
+                        )
                     except (ValueError, TypeError):
                         seq = None
+
+                    try:
+                        durak_id = (
+                            int(r.get("H_GOREV_DURAK_GECIS_DURAKID"))
+                            if r.get("H_GOREV_DURAK_GECIS_DURAKID") is not None
+                            else None
+                        )
+                    except (ValueError, TypeError):
+                        durak_id = None
+
+                    passed_at, passed_age_s = parse_ybs_timestamp_pair(
+                        r.get("SISTEMSAATI"),
+                        r.get("H_GOREV_D_G_GECISZAMANI"),
+                    )
+
+                    is_true_depar: bool | None
+                    if guzergah:
+                        if (
+                            route_stops is not None
+                            and guzergah in route_stops.true_depar_by_variant
+                        ):
+                            is_true_depar = route_stops.true_depar_by_variant[guzergah]
+                        elif extract_depar_code(guzergah) is None:
+                            is_true_depar = False
+                        else:
+                            is_true_depar = None
+                    else:
+                        is_true_depar = None
+
+                    last_stop_code: str | None = None
+                    last_stop_name: str | None = None
+                    if route_stops is not None:
+                        if durak_id is not None and durak_id in route_stops.by_durak_id:
+                            last_stop_code, last_stop_name = route_stops.by_durak_id[durak_id]
+                        elif seq is not None:
+                            if guzergah:
+                                match = route_stops.by_variant_seq.get((guzergah, seq))
+                                if (
+                                    match is None
+                                    and guzergah.endswith(("_D0", "_G0"))
+                                    and dir_letter
+                                ):
+                                    match = route_stops.by_dir_canonical_seq.get((dir_letter, seq))
+                            elif dir_letter:
+                                match = route_stops.by_dir_canonical_seq.get((dir_letter, seq))
+                            else:
+                                match = None
+                            if match is not None:
+                                last_stop_code, last_stop_name = match
+
                     buses.append(
                         BusPosition(
                             kapino=kapi,
@@ -835,27 +1345,40 @@ class IettClient:
                             route_code=hk,
                             direction_letter=dir_letter,
                             stop_sequence=seq,
+                            route_variant=guzergah or None,
+                            is_true_depar=is_true_depar,
+                            last_stop_code=last_stop_code or None,
+                            last_stop_name=last_stop_name or None,
+                            last_stop_passed_at=passed_at,
+                            last_stop_passed_age_s=passed_age_s,
                         )
                     )
-                return buses
+                return (buses, route_stops)
             except Exception:  # noqa: BLE001
-                return []
+                return ([], route_stops)
 
-        soap_buses, ntc_buses = await asyncio.gather(fetch_soap(), fetch_ntc())
+        soap_buses, (ntc_buses, route_stops) = await asyncio.gather(fetch_soap(), fetch_ntc())
+
+        # Classify is_true_depar for SOAP buses when route_variant is present
+        for b in soap_buses:
+            if b.route_variant and b.is_true_depar is None:
+                if route_stops is not None and b.route_variant in route_stops.true_depar_by_variant:
+                    b.is_true_depar = route_stops.true_depar_by_variant[b.route_variant]
+                elif extract_depar_code(b.route_variant) is None:
+                    b.is_true_depar = False
 
         merged: dict[str, BusPosition] = {}
         for b in ntc_buses:
             merged[b.kapino] = b
         for b in soap_buses:
             if b.kapino in merged:
-                # Merge fields
                 ex = merged[b.kapino]
                 merged[b.kapino] = BusPosition(
                     kapino=b.kapino,
                     plate=ex.plate or b.plate,
                     latitude=ex.latitude or b.latitude,
                     longitude=ex.longitude or b.longitude,
-                    speed=ex.speed or b.speed,
+                    speed=ex.speed if ex.speed is not None else b.speed,
                     operator=ex.operator or b.operator,
                     last_seen=ex.last_seen or b.last_seen,
                     route_code=hk,
@@ -863,12 +1386,24 @@ class IettClient:
                     direction=b.direction or ex.direction,
                     direction_letter=b.direction_letter or ex.direction_letter,
                     nearest_stop=b.nearest_stop or ex.nearest_stop,
-                    stop_sequence=ex.stop_sequence or b.stop_sequence,
+                    stop_sequence=ex.stop_sequence
+                    if ex.stop_sequence is not None
+                    else b.stop_sequence,
+                    route_variant=ex.route_variant or b.route_variant,
+                    is_true_depar=ex.is_true_depar
+                    if ex.is_true_depar is not None
+                    else b.is_true_depar,
+                    last_stop_code=ex.last_stop_code or b.last_stop_code,
+                    last_stop_name=ex.last_stop_name or b.last_stop_name,
+                    last_stop_passed_at=ex.last_stop_passed_at or b.last_stop_passed_at,
+                    last_stop_passed_age_s=ex.last_stop_passed_age_s
+                    if ex.last_stop_passed_age_s is not None
+                    else b.last_stop_passed_age_s,
                 )
             else:
                 merged[b.kapino] = b
 
-        # Enrich with RAM fleet plate & speed
+        # Enrich with RAM fleet plate & speed (and bounded plate cache)
         try:
             await self.ensure_fleet_fresh()
         except Exception:  # noqa: BLE001
@@ -883,8 +1418,15 @@ class IettClient:
                     bus.speed = fl.speed
                 if not bus.operator:
                     bus.operator = fl.operator
+            if not bus.plate:
+                hit, cached_plate = self._get_cached_plate(bus.kapino)
+                if hit and cached_plate:
+                    bus.plate = cached_plate
 
-        return list(merged.values())
+        result_buses = list(merged.values())
+        if result_buses:
+            self._harvest_live_positions(result_buses)
+        return result_buses
 
     async def get_route_schedule(self, hat_kodu: str) -> list[ScheduledDeparture]:
         """Fetch timetable departures for route *hat_kodu* (cached 1 hour)."""
@@ -901,7 +1443,9 @@ class IettClient:
                 f'<GetPlanlananSeferSaati_json xmlns="http://tempuri.org/"><HatKodu>{safe_hat}</HatKodu></GetPlanlananSeferSaati_json>',
                 '"http://tempuri.org/GetPlanlananSeferSaati_json"',
             )
-            records = self._extract_soap_json(xml, "GetPlanlananSeferSaati_jsonResult")
+            records = await asyncio.to_thread(
+                _extract_soap_json_sync, xml, "GetPlanlananSeferSaati_jsonResult"
+            )
             deps: list[ScheduledDeparture] = []
             for r in records:
                 deps.append(
@@ -932,8 +1476,10 @@ class IettClient:
         variants: set[str] = {s.route_variant for s in schedule if s.route_variant}
         return sorted(variants)
 
-    async def get_announcements(self, hat_kodu: str | None = None) -> list[Announcement]:
-        """Fetch active disruption announcements (cached 10 minutes)."""
+    async def get_announcements_with_status(
+        self, hat_kodu: str | None = None
+    ) -> tuple[list[Announcement], bool]:
+        """Fetch active disruption announcements along with degraded flag (cached 10 minutes)."""
         now_mono = time.monotonic()
         if (
             self._announcements_cache is None
@@ -945,7 +1491,9 @@ class IettClient:
                     '<GetDuyurular_json xmlns="http://tempuri.org/"/>',
                     '"http://tempuri.org/GetDuyurular_json"',
                 )
-                records = self._extract_soap_json(xml, "GetDuyurular_jsonResult")
+                records = await asyncio.to_thread(
+                    _extract_soap_json_sync, xml, "GetDuyurular_jsonResult"
+                )
                 all_ann: list[Announcement] = []
                 for r in records:
                     all_ann.append(
@@ -960,20 +1508,68 @@ class IettClient:
                         )
                     )
                 self._announcements_cache = (now_mono, all_ann)
+                self._announcements_degraded = False
             except Exception as exc:
                 _LOGGER.warning("Failed to fetch announcements: %s", exc)
-                if self._announcements_cache is None:
-                    self._announcements_cache = (now_mono, [])
+                self._announcements_degraded = True
+                if self._announcements_cache is not None:
+                    # Preserve previous cached announcements with a 60s retry timestamp
+                    retry_ts = now_mono - ANNOUNCEMENT_RAM_CACHE_TTL + 60
+                    self._announcements_cache = (retry_ts, self._announcements_cache[1])
 
-        ann_list = self._announcements_cache[1]
+        ann_list = self._announcements_cache[1] if self._announcements_cache is not None else []
         if hat_kodu:
             target = hat_kodu.strip().upper()
-            return [a for a in ann_list if a.route_code == target]
-        return ann_list
+            return ([a for a in ann_list if a.route_code == target], self._announcements_degraded)
+        return (ann_list, self._announcements_degraded)
+
+    async def get_announcements(self, hat_kodu: str | None = None) -> list[Announcement]:
+        """Fetch active disruption announcements (cached 10 minutes)."""
+        anns, _ = await self.get_announcements_with_status(hat_kodu)
+        return anns
 
     # ------------------------------------------------------------------
     # Single Vehicle Tracking (1c)
     # ------------------------------------------------------------------
+
+    async def _fetch_ntc_bus_location(self, kapi: str) -> dict[str, Any] | None:
+        """Query NTCAPI mainGetBusLocation_basic with deduplicated hyphen-toggle retry."""
+        for variant in dict.fromkeys([kapi, kapi.replace("-", "")]):
+            try:
+                payload = {"AKYOLBILYENI.K_ARAC.KAPINUMARASI": variant}
+                res = await self._ntc_call("mainGetBusLocation_basic", payload)
+                if isinstance(res, list) and res:
+                    item = res[0]
+                    if not isinstance(item, dict):
+                        continue
+                    try:
+                        lat = float(item.get("H_OTOBUSKONUM_ENLEM") or 0.0)
+                        lon = float(item.get("H_OTOBUSKONUM_BOYLAM") or 0.0)
+                    except (ValueError, TypeError):
+                        lat, lon = 0.0, 0.0
+                    try:
+                        speed = (
+                            int(item.get("H_OTOBUSKONUM_HIZ"))
+                            if item.get("H_OTOBUSKONUM_HIZ") is not None
+                            else None
+                        )
+                    except (ValueError, TypeError):
+                        speed = None
+
+                    plate = normalize_plate(item.get("K_ARAC_PLAKA"))
+                    if plate:
+                        self._cache_plate(kapi, plate)
+
+                    return {
+                        "plate": plate,
+                        "latitude": lat if lat != 0.0 else None,
+                        "longitude": lon if lon != 0.0 else None,
+                        "speed": speed,
+                        "last_seen": str(item.get("H_OTOBUSKONUM_KAYITZAMANI") or ""),
+                    }
+            except Exception:  # noqa: BLE001
+                pass
+        return None
 
     async def get_vehicle_status(self, kapino: str) -> BusPosition | None:
         """Fetch single vehicle position & metadata by Kapı No.
@@ -991,45 +1587,17 @@ class IettClient:
             except Exception:  # noqa: BLE001
                 pass
 
-        async def fetch_ntc_location() -> dict[str, Any] | None:
-            for variant in (kapi, kapi.replace("-", "")):
-                try:
-                    payload = {"AKYOLBILYENI.K_ARAC.KAPINUMARASI": variant}
-                    res = await self._ntc_call("mainGetBusLocation_basic", payload)
-                    if isinstance(res, list) and res:
-                        item = res[0]
-                        try:
-                            lat = float(item.get("H_OTOBUSKONUM_ENLEM") or 0.0)
-                            lon = float(item.get("H_OTOBUSKONUM_BOYLAM") or 0.0)
-                        except (ValueError, TypeError):
-                            lat, lon = 0.0, 0.0
-                        try:
-                            speed = (
-                                int(item.get("H_OTOBUSKONUM_HIZ"))
-                                if item.get("H_OTOBUSKONUM_HIZ") is not None
-                                else None
-                            )
-                        except (ValueError, TypeError):
-                            speed = None
-
-                        return {
-                            "plate": normalize_plate(item.get("K_ARAC_PLAKA")),
-                            "latitude": lat if lat != 0.0 else None,
-                            "longitude": lon if lon != 0.0 else None,
-                            "speed": speed,
-                            "last_seen": str(item.get("H_OTOBUSKONUM_KAYITZAMANI") or ""),
-                        }
-                except Exception:  # noqa: BLE001
-                    pass
-            return None
-
-        _, ntc_data = await asyncio.gather(ensure_fleet_safe(), fetch_ntc_location())
+        _, ntc_data = await asyncio.gather(ensure_fleet_safe(), self._fetch_ntc_bus_location(kapi))
         bus_fleet = self._fleet_by_kapino.get(kapi)
 
         if not bus_fleet and not ntc_data:
             return None
 
         plate = (ntc_data and ntc_data.get("plate")) or (bus_fleet and bus_fleet.plate)
+        if not plate:
+            hit, cached_plate = self._get_cached_plate(kapi)
+            if hit and cached_plate:
+                plate = cached_plate
         lat = (ntc_data and ntc_data.get("latitude")) or (bus_fleet and bus_fleet.latitude)
         lon = (ntc_data and ntc_data.get("longitude")) or (bus_fleet and bus_fleet.longitude)
         speed = (

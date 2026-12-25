@@ -58,6 +58,11 @@ async def async_get_config_entry_diagnostics(
     client = domain_data.get("client")
     fleet_count = len(client._fleet_by_kapino) if client else 0
     token_valid = bool(client._token) if client else False
+    fleet_meta: dict[str, Any] = {}
+    if client is not None and callable(getattr(client, "get_fleet_meta", None)):
+        raw_meta = client.get_fleet_meta()
+        if isinstance(raw_meta, dict):
+            fleet_meta = raw_meta
 
     return {
         "entry": {
@@ -72,5 +77,6 @@ async def async_get_config_entry_diagnostics(
         "engine_status": {
             "fleet_cached_buses": fleet_count,
             "token_valid": token_valid,
+            **fleet_meta,
         },
     }

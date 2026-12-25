@@ -191,6 +191,12 @@ class IettStopSlotTrackerEntity(CoordinatorEntity[IettEntryCoordinator], Tracker
             "route_code": veh.get("route_code"),
             "destination": veh.get("destination"),
             "kapino": veh.get("kapino"),
+            "route_variant": veh.get("route_variant"),
+            "depar_code": veh.get("depar_code"),
+            "is_true_depar": veh.get("is_true_depar"),
+            "prediction_type": veh.get("prediction_type"),
+            "stop_order": veh.get("stop_order"),
+            "data_source": veh.get("data_source"),
         }
         if ATTR_OPT_HATNO in selected:
             out[ATTR_OPT_HATNO] = veh.get(ATTR_OPT_HATNO)

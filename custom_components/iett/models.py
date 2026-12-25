@@ -5,11 +5,15 @@ All models tolerate unknown extra fields from upstream payloads.
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from .normalizers import normalize_kapino, normalize_plate
+from .normalizers import (
+    clean_destination,
+    extract_depar_code,
+    normalize_kapino,
+    normalize_plate,
+)
 
 
 @dataclass(slots=True)
@@ -64,6 +68,7 @@ class Amenities:
     wifi: bool | None = None
     ac: bool | None = None
     accessible: bool | None = None
+    bicycle: bool | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> Amenities:
@@ -72,8 +77,13 @@ class Amenities:
         return cls(
             usb=_parse_amenity(data.get("usb")),
             wifi=_parse_amenity(data.get("wifi")),
-            ac=_parse_amenity(data.get("ac") or data.get("klima")),
-            accessible=_parse_amenity(data.get("accessible") or data.get("engelli")),
+            ac=_parse_amenity(data.get("ac") if "ac" in data else data.get("klima")),
+            accessible=_parse_amenity(
+                data.get("accessible") if "accessible" in data else data.get("engelli")
+            ),
+            bicycle=_parse_amenity(
+                data.get("bicycle") if "bicycle" in data else data.get("bisiklet")
+            ),
         )
 
     def to_dict(self) -> dict[str, bool | None]:
@@ -82,6 +92,7 @@ class Amenities:
             "wifi": self.wifi,
             "ac": self.ac,
             "accessible": self.accessible,
+            "bicycle": self.bicycle,
         }
 
 
@@ -100,6 +111,12 @@ class Arrival:
     speed_kmh: int | None = None
     last_seen_ts: str | None = None
     amenities: Amenities = field(default_factory=Amenities)
+    route_variant: str | None = None
+    depar_code: str | None = None
+    is_true_depar: bool | None = None
+    prediction_type: str | None = None
+    stop_order: int | None = None
+    data_source: str | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Arrival:
@@ -120,21 +137,55 @@ class Arrival:
         except (ValueError, TypeError):
             speed_int = None
 
-        raw_dest = str(data.get("destination", "")).strip()
-        cleaned_dest = re.sub(r"\s+", " ", raw_dest)
+        try:
+            lat = float(data["lat"]) if data.get("lat") not in (None, 0.0) else None
+        except (ValueError, TypeError):
+            lat = None
+
+        try:
+            lon = float(data["lon"]) if data.get("lon") not in (None, 0.0) else None
+        except (ValueError, TypeError):
+            lon = None
+
+        try:
+            stop_order = int(data["stop_order"]) if data.get("stop_order") is not None else None
+        except (ValueError, TypeError):
+            stop_order = None
+
+        route_code = str(data.get("route_code", "")).strip()
+        cleaned_dest = clean_destination(data.get("destination", ""), route_code)
+
+        route_variant = str(data["route_variant"]).strip() if data.get("route_variant") else None
+        depar_code = (
+            str(data["depar_code"]).strip()
+            if data.get("depar_code")
+            else extract_depar_code(route_variant)
+        )
+        raw_true_depar = data.get("is_true_depar")
+        is_true_depar = raw_true_depar if isinstance(raw_true_depar, bool) else None
+        prediction_type = (
+            str(data["prediction_type"]).strip() if data.get("prediction_type") else None
+        )
+        data_source = str(data["data_source"]).strip() if data.get("data_source") else None
 
         return cls(
-            route_code=str(data.get("route_code", "")).strip(),
+            route_code=route_code,
             destination=cleaned_dest,
             eta_minutes=eta_minutes_int,
             eta_raw=eta_raw,
             kapino=normalize_kapino(data.get("kapino")),
             plate=normalize_plate(data.get("plate")),
-            lat=float(data["lat"]) if data.get("lat") not in (None, 0.0) else None,
-            lon=float(data["lon"]) if data.get("lon") not in (None, 0.0) else None,
+            lat=lat,
+            lon=lon,
             speed_kmh=speed_int,
             last_seen_ts=str(data["last_seen_ts"]) if data.get("last_seen_ts") else None,
             amenities=amenities,
+            route_variant=route_variant,
+            depar_code=depar_code,
+            is_true_depar=is_true_depar,
+            prediction_type=prediction_type,
+            stop_order=stop_order,
+            data_source=data_source,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -150,6 +201,12 @@ class Arrival:
             "speed_kmh": self.speed_kmh,
             "last_seen_ts": self.last_seen_ts,
             "amenities": self.amenities.to_dict(),
+            "route_variant": self.route_variant,
+            "depar_code": self.depar_code,
+            "is_true_depar": self.is_true_depar,
+            "prediction_type": self.prediction_type,
+            "stop_order": self.stop_order,
+            "data_source": self.data_source,
         }
 
 
@@ -170,6 +227,12 @@ class BusPosition:
     direction_letter: str | None = None
     nearest_stop: str | None = None
     stop_sequence: int | None = None
+    route_variant: str | None = None
+    is_true_depar: bool | None = None
+    last_stop_code: str | None = None
+    last_stop_name: str | None = None
+    last_stop_passed_at: str | None = None
+    last_stop_passed_age_s: int | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> BusPosition:
@@ -193,6 +256,18 @@ class BusPosition:
         except (ValueError, TypeError):
             seq = None
 
+        try:
+            passed_age = (
+                int(data["last_stop_passed_age_s"])
+                if data.get("last_stop_passed_age_s") is not None
+                else None
+            )
+        except (ValueError, TypeError):
+            passed_age = None
+
+        raw_true_depar = data.get("is_true_depar")
+        is_true_depar = raw_true_depar if isinstance(raw_true_depar, bool) else None
+
         return cls(
             kapino=normalize_kapino(data.get("kapino")) or str(data.get("kapino", "")),
             plate=normalize_plate(data.get("plate")),
@@ -209,6 +284,18 @@ class BusPosition:
             else None,
             nearest_stop=str(data["nearest_stop"]) if data.get("nearest_stop") else None,
             stop_sequence=seq,
+            route_variant=str(data["route_variant"]).strip() if data.get("route_variant") else None,
+            is_true_depar=is_true_depar,
+            last_stop_code=str(data["last_stop_code"]).strip()
+            if data.get("last_stop_code")
+            else None,
+            last_stop_name=str(data["last_stop_name"]).strip()
+            if data.get("last_stop_name")
+            else None,
+            last_stop_passed_at=str(data["last_stop_passed_at"]).strip()
+            if data.get("last_stop_passed_at")
+            else None,
+            last_stop_passed_age_s=passed_age,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -226,6 +313,12 @@ class BusPosition:
             "direction_letter": self.direction_letter,
             "nearest_stop": self.nearest_stop,
             "stop_sequence": self.stop_sequence,
+            "route_variant": self.route_variant,
+            "is_true_depar": self.is_true_depar,
+            "last_stop_code": self.last_stop_code,
+            "last_stop_name": self.last_stop_name,
+            "last_stop_passed_at": self.last_stop_passed_at,
+            "last_stop_passed_age_s": self.last_stop_passed_age_s,
         }
 
 

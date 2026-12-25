@@ -46,7 +46,7 @@ jobs:
 
       - name: Run Pytest
         run: |
-          python -m pytest -v --cov=custom_components.iett --cov-report=term-missing
+          python -m pytest -v --cov=custom_components.iett --cov-fail-under=88 --cov-report=term-missing
 
       - name: Check Card JS Syntax
         run: |

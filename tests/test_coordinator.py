@@ -240,14 +240,17 @@ class TestRouteCoordinator:
                 ),
             ]
         )
-        client.get_announcements = AsyncMock(
-            return_value=[
-                Announcement(
-                    route_code="500T",
-                    type="Uyarı",
-                    message="Sefer gecikmeli",
-                )
-            ]
+        client.get_announcements_with_status = AsyncMock(
+            return_value=(
+                [
+                    Announcement(
+                        route_code="500T",
+                        type="Uyarı",
+                        message="Sefer gecikmeli",
+                    )
+                ],
+                False,
+            )
         )
 
         entry = _make_entry(

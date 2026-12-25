@@ -487,9 +487,7 @@ class TestRouteAnnouncementSensorsEdgeCases:
         coord = _mock_coord(
             {
                 "announcement_count": 1,
-                "announcements": [
-                    {"type": None, "message": "Arıza bildirimi", "updated_at": None}
-                ],
+                "announcements": [{"type": None, "message": "Arıza bildirimi", "updated_at": None}],
             }
         )
         ann_s = IettRouteAnnouncementsSensor(coord, entry, _mock_device())

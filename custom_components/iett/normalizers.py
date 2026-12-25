@@ -136,6 +136,119 @@ def haversine_meters(
 
 
 _HHMM_RE = re.compile(r"\b([01]\d|2[0-3]):([0-5]\d)\b")
+_TZ_SUFFIX_RE = re.compile(r"(?:[Zz]|[+-]\d{2}:?\d{2})$")
+_HMS_ONLY_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d):([0-5]\d)$")
+
+
+def extract_depar_code(route_variant: str | None) -> str | None:
+    """Extract depar code from route variant, returning None for canonical _D0/_G0."""
+    if not route_variant:
+        return None
+    variant = str(route_variant).strip()
+    if not variant:
+        return None
+    upper = variant.upper()
+    if upper.endswith(("_D0", "_G0")):
+        return None
+    if "_" not in upper:
+        return None
+    tail = upper.rsplit("_", 1)[-1].strip()
+    return tail or None
+
+
+def clean_destination(raw: str | None, route_code: str | None = None) -> str:
+    """Collapse whitespace and strip redundant leading route_code prefix from destination."""
+    if raw is None:
+        return ""
+    text = re.sub(r"\s+", " ", str(raw)).strip()
+    if not text:
+        return ""
+    if route_code:
+        rc = str(route_code).strip()
+        if rc:
+            match = re.match(
+                rf"^{re.escape(rc)}(?:\s*-\s*|\s+)(.*)$",
+                text,
+                flags=re.IGNORECASE,
+            )
+            if match:
+                stripped = match.group(1).strip()
+                if stripped:
+                    return stripped
+    return text
+
+
+def _parse_ybs_local_dt(raw: Any) -> datetime | None:
+    """Parse a YBS timestamp into a naive local datetime, stripping fake UTC suffixes."""
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    cleaned = _TZ_SUFFIX_RE.sub("", s).strip()
+    if not cleaned:
+        return None
+    try:
+        dt = datetime.fromisoformat(cleaned)
+        return dt.replace(tzinfo=None)
+    except ValueError:
+        pass
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M:%S.%f", "%d.%m.%Y %H:%M:%S"):
+        try:
+            return datetime.strptime(cleaned, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def parse_ybs_timestamp_pair(system_ts: Any, pass_ts: Any) -> tuple[str | None, int | None]:
+    """Parse YBS (SISTEMSAATI, H_GOREV_D_G_GECISZAMANI) in the same local clock space.
+
+    Returns ``(hh_mm_ss, age_seconds)`` where ``age_seconds`` is clamped to ``>= 0``
+    when ``-120 <= (sys_dt - pass_dt).total_seconds() <= 86400``, else ``None``.
+    """
+    pass_dt = _parse_ybs_local_dt(pass_ts)
+    sys_dt = _parse_ybs_local_dt(system_ts)
+
+    if pass_dt is None:
+        if pass_ts is None:
+            return (None, None)
+        pass_match = _HMS_ONLY_RE.match(str(pass_ts).strip())
+        if not pass_match:
+            return (None, None)
+        hh_mm_ss = f"{pass_match.group(1)}:{pass_match.group(2)}:{pass_match.group(3)}"
+        if sys_dt is not None:
+            pass_dt = sys_dt.replace(
+                hour=int(pass_match.group(1)),
+                minute=int(pass_match.group(2)),
+                second=int(pass_match.group(3)),
+                microsecond=0,
+            )
+        elif system_ts is not None:
+            sys_match = _HMS_ONLY_RE.match(str(system_ts).strip())
+            if sys_match:
+                base = datetime(2000, 1, 1)
+                sys_dt = base.replace(
+                    hour=int(sys_match.group(1)),
+                    minute=int(sys_match.group(2)),
+                    second=int(sys_match.group(3)),
+                )
+                pass_dt = base.replace(
+                    hour=int(pass_match.group(1)),
+                    minute=int(pass_match.group(2)),
+                    second=int(pass_match.group(3)),
+                )
+        if pass_dt is None or sys_dt is None:
+            return (hh_mm_ss, None)
+    else:
+        hh_mm_ss = pass_dt.strftime("%H:%M:%S")
+        if sys_dt is None:
+            return (hh_mm_ss, None)
+
+    raw_diff = (sys_dt - pass_dt).total_seconds()
+    if -120 <= raw_diff <= 86400:
+        return (hh_mm_ss, max(0, int(raw_diff)))
+    return (hh_mm_ss, None)
 
 
 def format_arrival_time(
@@ -232,9 +345,13 @@ def format_announcement_attributes(
         raw_msg = first.get("message")
         raw_time = first.get("updated_at")
 
-        first_type = str(raw_type).strip() if raw_type is not None and str(raw_type).strip() else None
+        first_type = (
+            str(raw_type).strip() if raw_type is not None and str(raw_type).strip() else None
+        )
         first_msg = str(raw_msg).strip() if raw_msg is not None and str(raw_msg).strip() else None
-        first_time = str(raw_time).strip() if raw_time is not None and str(raw_time).strip() else None
+        first_time = (
+            str(raw_time).strip() if raw_time is not None and str(raw_time).strip() else None
+        )
 
         detail = format_announcement_item(first) or empty_detail_msg
         summary_items = [format_announcement_item(a) for a in anns if format_announcement_item(a)]
@@ -257,6 +374,7 @@ def format_announcement_attributes(
         "duyuru_ozeti": duyuru_ozeti,
         "duyurular": summary_items,
         "announcements": anns,
+        "announcements_degraded": bool(coord_data.get("announcements_degraded", False)),
     }
 
     if is_active_sensor:
